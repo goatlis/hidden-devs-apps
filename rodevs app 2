@@ -1,0 +1,394 @@
+--!strict
+
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Config = require(ReplicatedStorage:WaitForChild("CombatConfig"))
+local AnimationHandler = require(ReplicatedStorage:WaitForChild("AnimationHandler"))
+local CombatRemote = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Combat") :: RemoteEvent
+
+local C = Config.Combat
+local M1_COUNT = #Config.Animations.M1
+
+local character = script.Parent :: Model
+local humanoid = character:WaitForChild("Humanoid") :: Humanoid
+local rootPart = character:WaitForChild("HumanoidRootPart") :: BasePart
+humanoid:WaitForChild("Animator", 5)
+
+local anims = AnimationHandler.setup(character, { "M1", "Downslam", "Block" })
+task.spawn(AnimationHandler.overrideDefaultAnims, character)
+
+local comboIndex = 0
+local lastSwingTime = 0
+local swingId = 0
+local blocking = false
+
+local function playAnim(key: string, index: number?, fade: number?)
+	if anims then
+		anims:play(key, index, fade)
+	end
+end
+
+local function stopAnim(key: string, fade: number?)
+	if anims then
+		anims:stop(key, fade)
+	end
+end
+
+local function isStunned(): boolean
+	local untilTime = character:GetAttribute("StunUntil") :: any
+	return typeof(untilTime) == "number" and workspace:GetServerTimeNow() < untilTime
+end
+
+local function isParkouring(): boolean
+	return character:GetAttribute("Parkour") ~= nil
+end
+
+local overlapParams = OverlapParams.new()
+overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+overlapParams.FilterDescendantsInstances = { character }
+
+local function humanoidModelOf(part: Instance): Model?
+	local current: Instance? = part
+	while current and current ~= workspace do
+		if current:IsA("Model") and current:FindFirstChildOfClass("Humanoid") then
+			return current
+		end
+		current = current.Parent
+	end
+	return nil
+end
+
+local function findTarget(range: number): Model?
+	local origin = rootPart.Position
+	local lookDir = rootPart.CFrame.LookVector
+	local bestModel: Model? = nil
+	local bestDist = math.huge
+	local checked: { [Model]: boolean } = {}
+
+	for _, part in workspace:GetPartBoundsInRadius(origin, range + 3, overlapParams) do
+		local model = humanoidModelOf(part)
+		if model and not checked[model] then
+			checked[model] = true
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			local root = model:FindFirstChild("HumanoidRootPart")
+			if hum and hum.Health > 0 and root and root:IsA("BasePart") then
+				local offset = root.Position - origin
+				local dist = offset.Magnitude
+				if dist <= range and dist < bestDist and (dist < 4 or lookDir:Dot(offset.Unit) > 0.2) then
+					bestDist = dist
+					bestModel = model
+				end
+			end
+		end
+	end
+	return bestModel
+end
+
+local function canAct(): boolean
+	return humanoid.Health > 0 and not blocking and not isStunned() and not isParkouring()
+end
+
+local function swing()
+	if not anims or not canAct() then
+		return
+	end
+	local now = os.clock()
+	if now - lastSwingTime < C.M1Cooldown then
+		return
+	end
+	local comboExpired = now - lastSwingTime > C.ComboResetTime
+	lastSwingTime = now
+	swingId += 1
+	local thisSwing = swingId
+
+	local airborne = humanoid.FloorMaterial == Enum.Material.Air
+	if airborne and UserInputService:IsKeyDown(Enum.KeyCode.S) then
+		playAnim("Downslam", nil, 0.05)
+		task.delay(C.DownslamHitTime, function()
+			if thisSwing ~= swingId or humanoid.Health <= 0 or isStunned() then
+				return
+			end
+			local model = findTarget(C.DownslamRange)
+			if model then
+				CombatRemote:FireServer("Downslam", model)
+			end
+		end)
+		return
+	end
+
+	if comboExpired then
+		comboIndex = 0
+	end
+	comboIndex = comboIndex % M1_COUNT + 1
+	local thisCombo = comboIndex
+	playAnim("M1", thisCombo, 0.05)
+
+	task.delay(C.M1HitTimes[thisCombo] or 0.2, function()
+		if thisSwing ~= swingId or humanoid.Health <= 0 or isStunned() then
+			return
+		end
+		CombatRemote:FireServer("M1", findTarget(C.M1Range), thisCombo)
+	end)
+end
+
+local function setBlock(active: boolean)
+	if blocking == active then
+		return
+	end
+	if active and (humanoid.Health <= 0 or isStunned() or isParkouring()) then
+		return
+	end
+	blocking = active
+	character:SetAttribute("BlockLocal", if active then true else nil)
+	CombatRemote:FireServer(if active then "BlockStart" else "BlockEnd")
+	if active then
+		swingId += 1
+		stopAnim("M1", 0.1)
+		stopAnim("Downslam", 0.1)
+		playAnim("Block", nil, 0.15)
+	else
+		stopAnim("Block", 0.15)
+	end
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.KeyCode == Enum.KeyCode.ButtonR2 then
+		swing()
+	elseif input.KeyCode == Enum.KeyCode.E then
+		setBlock(true)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.KeyCode == Enum.KeyCode.E then
+		setBlock(false)
+	end
+end)
+
+UserInputService.WindowFocusReleased:Connect(function()
+	setBlock(false)
+end)
+
+character:GetAttributeChangedSignal("StunUntil"):Connect(function()
+	if not isStunned() then
+		return
+	end
+	swingId += 1
+	comboIndex = 0
+	stopAnim("M1", 0.1)
+	stopAnim("Downslam", 0.1)
+end)
+
+CombatRemote.OnClientEvent:Connect(function(action: string, value: any)
+	if action == "Knockback" and typeof(value) == "Vector3" and humanoid.Health > 0 then
+		rootPart.AssemblyLinearVelocity = value
+	end
+end)
+
+humanoid.Died:Connect(function()
+	swingId += 1
+	setBlock(false)
+end)
+-- m1 combo, downslam and blocking. client detects hits, server validates them
+
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Config = require(ReplicatedStorage:WaitForChild("CombatConfig"))
+local AnimationHandler = require(ReplicatedStorage:WaitForChild("AnimationHandler"))
+local CombatRemote = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("Combat") :: RemoteEvent
+
+local C = Config.Combat
+local M1_COUNT = #Config.Animations.M1
+
+local character = script.Parent :: Model
+local humanoid = character:WaitForChild("Humanoid") :: Humanoid
+local rootPart = character:WaitForChild("HumanoidRootPart") :: BasePart
+humanoid:WaitForChild("Animator", 5)
+
+local anims = AnimationHandler.setup(character, { "M1", "Downslam", "Block" })
+task.spawn(AnimationHandler.overrideDefaultAnims, character)
+
+local comboIndex = 0
+local lastSwingTime = 0
+local swingId = 0
+local blocking = false
+
+local function playAnim(key: string, index: number?, fade: number?)
+	if anims then
+		anims:play(key, index, fade)
+	end
+end
+
+local function stopAnim(key: string, fade: number?)
+	if anims then
+		anims:stop(key, fade)
+	end
+end
+
+local function isStunned(): boolean
+	local untilTime = character:GetAttribute("StunUntil") :: any
+	return typeof(untilTime) == "number" and workspace:GetServerTimeNow() < untilTime
+end
+
+local function isParkouring(): boolean
+	return character:GetAttribute("Parkour") ~= nil
+end
+
+local overlapParams = OverlapParams.new()
+overlapParams.FilterType = Enum.RaycastFilterType.Exclude
+overlapParams.FilterDescendantsInstances = { character }
+
+local function humanoidModelOf(part: Instance): Model?
+	local current: Instance? = part
+	while current and current ~= workspace do
+		if current:IsA("Model") and current:FindFirstChildOfClass("Humanoid") then
+			return current
+		end
+		current = current.Parent
+	end
+	return nil
+end
+
+-- closest living character in front of us
+local function findTarget(range: number): Model?
+	local origin = rootPart.Position
+	local lookDir = rootPart.CFrame.LookVector
+	local bestModel: Model? = nil
+	local bestDist = math.huge
+	local checked: { [Model]: boolean } = {}
+
+	for _, part in workspace:GetPartBoundsInRadius(origin, range + 3, overlapParams) do
+		local model = humanoidModelOf(part)
+		if model and not checked[model] then
+			checked[model] = true
+			local hum = model:FindFirstChildOfClass("Humanoid")
+			local root = model:FindFirstChild("HumanoidRootPart")
+			if hum and hum.Health > 0 and root and root:IsA("BasePart") then
+				local offset = root.Position - origin
+				local dist = offset.Magnitude
+				if dist <= range and dist < bestDist and (dist < 4 or lookDir:Dot(offset.Unit) > 0.2) then
+					bestDist = dist
+					bestModel = model
+				end
+			end
+		end
+	end
+	return bestModel
+end
+
+local function canAct(): boolean
+	return humanoid.Health > 0 and not blocking and not isStunned() and not isParkouring()
+end
+
+local function swing()
+	if not anims or not canAct() then
+		return
+	end
+	local now = os.clock()
+	if now - lastSwingTime < C.M1Cooldown then
+		return
+	end
+	local comboExpired = now - lastSwingTime > C.ComboResetTime
+	lastSwingTime = now
+	swingId += 1
+	local thisSwing = swingId
+
+	-- m1 + s while airborne = downslam
+	local airborne = humanoid.FloorMaterial == Enum.Material.Air
+	if airborne and UserInputService:IsKeyDown(Enum.KeyCode.S) then
+		playAnim("Downslam", nil, 0.05)
+		task.delay(C.DownslamHitTime, function()
+			if thisSwing ~= swingId or humanoid.Health <= 0 or isStunned() then
+				return
+			end
+			local model = findTarget(C.DownslamRange)
+			if model then
+				CombatRemote:FireServer("Downslam", model)
+			end
+		end)
+		return
+	end
+
+	if comboExpired then
+		comboIndex = 0
+	end
+	comboIndex = comboIndex % M1_COUNT + 1
+	local thisCombo = comboIndex
+	playAnim("M1", thisCombo, 0.05)
+
+	-- report every swing, even a miss, so the server combo stays in step
+	task.delay(C.M1HitTimes[thisCombo] or 0.2, function()
+		if thisSwing ~= swingId or humanoid.Health <= 0 or isStunned() then
+			return
+		end
+		CombatRemote:FireServer("M1", findTarget(C.M1Range), thisCombo)
+	end)
+end
+
+local function setBlock(active: boolean)
+	if blocking == active then
+		return
+	end
+	if active and (humanoid.Health <= 0 or isStunned() or isParkouring()) then
+		return
+	end
+	blocking = active
+	character:SetAttribute("BlockLocal", if active then true else nil)
+	CombatRemote:FireServer(if active then "BlockStart" else "BlockEnd")
+	if active then
+		swingId += 1
+		stopAnim("M1", 0.1)
+		stopAnim("Downslam", 0.1)
+		playAnim("Block", nil, 0.15)
+	else
+		stopAnim("Block", 0.15)
+	end
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then
+		return
+	end
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.KeyCode == Enum.KeyCode.ButtonR2 then
+		swing()
+	elseif input.KeyCode == Enum.KeyCode.E then
+		setBlock(true)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input.KeyCode == Enum.KeyCode.E then
+		setBlock(false)
+	end
+end)
+
+UserInputService.WindowFocusReleased:Connect(function()
+	setBlock(false)
+end)
+
+-- getting stunned breaks the combo
+character:GetAttributeChangedSignal("StunUntil"):Connect(function()
+	if not isStunned() then
+		return
+	end
+	swingId += 1
+	comboIndex = 0
+	stopAnim("M1", 0.1)
+	stopAnim("Downslam", 0.1)
+end)
+
+CombatRemote.OnClientEvent:Connect(function(action: string, value: any)
+	if action == "Knockback" and typeof(value) == "Vector3" and humanoid.Health > 0 then
+		rootPart.AssemblyLinearVelocity = value
+	end
+end)
+
+humanoid.Died:Connect(function()
+	swingId += 1
+	setBlock(false)
+end)
