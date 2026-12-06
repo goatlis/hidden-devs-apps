@@ -1,0 +1,274 @@
+local CollectionService = game:GetService("CollectionService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local FootstepModule = require(ReplicatedStorage:WaitForChild("FootstepModule"))
+local worldState = ReplicatedStorage:WaitForChild("WorldState")
+local useAnimRemote = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("UseAnim")
+local pickupAnimRemote = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("PickupAnim")
+local inventory = ServerScriptService:WaitForChild("Inventory")
+local addItemFunc = inventory:WaitForChild("AddItem")
+local getEquippedFunc = inventory:WaitForChild("GetEquippedItem")
+local watcherAI = ServerScriptService:FindFirstChild("WatcherAI")
+local emitNoise = watcherAI and watcherAI:FindFirstChild("EmitNoise")
+
+local playerCooldowns = {}
+local respawnScheduled = {}
+local activeHolders = {}
+
+local function findResource(inst)
+	local current = inst
+	while current and current ~= workspace do
+		if CollectionService:HasTag(current, "Choppable") then
+			return current, "Choppable"
+		elseif CollectionService:HasTag(current, "Gatherable") then
+			return current, "Gatherable"
+		end
+		current = current.Parent
+	end
+	return nil, nil
+end
+
+local function getPromptWorldPos(prompt)
+	local p = prompt.Parent
+	if not p then
+		return nil
+	end
+	if p:IsA("Attachment") then
+		return p.WorldPosition
+	elseif p:IsA("BasePart") then
+		return p.Position
+	elseif p:IsA("Model") then
+		return p:GetPivot().Position
+	end
+	return nil
+end
+
+local function isPlayerInRange(player, prompt)
+	if player:GetAttribute("Eliminated") == true then
+		return false
+	end
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local pos = getPromptWorldPos(prompt)
+	if not hum or hum.Health <= 0 or not root or not pos then
+		return false
+	end
+	return (root.Position - pos).Magnitude <= (prompt.MaxActivationDistance + 5)
+end
+
+local function playResourceSound(part, isChop, itemId)
+	if not part then
+		return
+	end
+	local soundId
+	if isChop then
+		local customId = script:GetAttribute("ChopSoundId")
+		if typeof(customId) == "string" and customId ~= "" then
+			soundId = customId
+		end
+	end
+	if not soundId and FootstepModule.SoundIds then
+		local bankName = (itemId == "Stone") and "Gravel" or "Wood"
+		local bank = FootstepModule.SoundIds[bankName]
+		if bank and #bank > 0 then
+			soundId = FootstepModule:GetRandomSound(bank)
+		end
+	end
+	if not soundId then
+		return
+	end
+	local s = Instance.new("Sound")
+	s.SoundId = soundId
+	s.Volume = isChop and (script:GetAttribute("ChopVolume") or 0.9) or 0.6
+	s.PlaybackSpeed = isChop and (script:GetAttribute("ChopPitch") or 0.68) or (0.85 + math.random() * 0.2)
+	s.RollOffMaxDistance = 40
+	s.Parent = part
+	s:Play()
+	s.Ended:Once(function()
+		s:Destroy()
+	end)
+	task.delay(2, function()
+		if s.Parent then
+			s:Destroy()
+		end
+	end)
+end
+
+local function getNodeConfig(model, kind)
+	if kind == "Choppable" then
+		return {
+			remainAttr = "WoodRemaining",
+			maxAttr = "MaxWood",
+			defaultMax = 5,
+			actionLabel = "Chop",
+			itemId = script:GetAttribute("WoodItemId") or "Firewood",
+			requiredTool = script:GetAttribute("RequiredToolId") or "Axe",
+		}
+	end
+	return {
+		remainAttr = "AmountRemaining",
+		maxAttr = "MaxAmount",
+		defaultMax = 4,
+		actionLabel = model:GetAttribute("ActionLabel") or "Gather",
+		itemId = model:GetAttribute("GatherItemId") or "Stone",
+		requiredTool = model:GetAttribute("RequiredToolId") or "",
+	}
+end
+
+local function updatePrompt(model, prompt, kind)
+	local cfg = getNodeConfig(model, kind)
+	local remaining = model:GetAttribute(cfg.remainAttr) or 0
+	local baseName = model:GetAttribute("BaseName") or model.Name
+	prompt.ActionText = cfg.actionLabel
+	prompt.ObjectText = string.format("%s (%d)", baseName, remaining)
+	prompt.Enabled = remaining > 0
+end
+
+local function flashPromptMessage(model, prompt, kind, msg)
+	local holders = activeHolders[prompt]
+	local count = 0
+	if holders then
+		for _ in holders do
+			count += 1
+		end
+	end
+	if count > 1 then
+		return
+	end
+	prompt.ActionText = msg
+	task.delay(1.1, function()
+		if prompt.Parent then
+			updatePrompt(model, prompt, kind)
+		end
+	end)
+end
+
+local function initResource(model, kind)
+	if not model:GetAttribute("BaseName") then
+		model:SetAttribute("BaseName", model.Name)
+	end
+	local cfg = getNodeConfig(model, kind)
+	if typeof(model:GetAttribute(cfg.remainAttr)) ~= "number" then
+		model:SetAttribute(cfg.remainAttr, model:GetAttribute(cfg.maxAttr) or cfg.defaultMax)
+	end
+	for _, desc in model:GetDescendants() do
+		if desc:IsA("ProximityPrompt") then
+			updatePrompt(model, desc, kind)
+			break
+		end
+	end
+end
+
+for _, m in CollectionService:GetTagged("Choppable") do
+	initResource(m, "Choppable")
+end
+for _, m in CollectionService:GetTagged("Gatherable") do
+	initResource(m, "Gatherable")
+end
+CollectionService:GetInstanceAddedSignal("Choppable"):Connect(function(m)
+	initResource(m, "Choppable")
+end)
+CollectionService:GetInstanceAddedSignal("Gatherable"):Connect(function(m)
+	initResource(m, "Gatherable")
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	playerCooldowns[player] = nil
+	for prompt, holders in activeHolders do
+		holders[player] = nil
+	end
+end)
+
+ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt, player)
+	local model, kind = findResource(prompt)
+	if not model then
+		return
+	end
+	if not activeHolders[prompt] then
+		activeHolders[prompt] = {}
+	end
+	activeHolders[prompt][player] = true
+	if kind == "Choppable" and isPlayerInRange(player, prompt) then
+		local cfg = getNodeConfig(model, kind)
+		if cfg.requiredTool == "" or getEquippedFunc:Invoke(player) == cfg.requiredTool then
+			useAnimRemote:FireClient(player, cfg.requiredTool ~= "" and cfg.requiredTool or "Axe")
+		end
+	end
+end)
+
+ProximityPromptService.PromptButtonHoldEnded:Connect(function(prompt, player)
+	if activeHolders[prompt] then
+		activeHolders[prompt][player] = nil
+	end
+end)
+
+ProximityPromptService.PromptTriggered:Connect(function(prompt, player)
+	local model, kind = findResource(prompt)
+	if not model or not isPlayerInRange(player, prompt) then
+		return
+	end
+	local now = os.clock()
+	if (playerCooldowns[player] or 0) + 0.35 > now then
+		return
+	end
+	local cfg = getNodeConfig(model, kind)
+	local remaining = model:GetAttribute(cfg.remainAttr) or 0
+	if remaining <= 0 then
+		updatePrompt(model, prompt, kind)
+		return
+	end
+	if cfg.requiredTool ~= "" and getEquippedFunc:Invoke(player) ~= cfg.requiredTool then
+		flashPromptMessage(model, prompt, kind, "Equip " .. cfg.requiredTool)
+		return
+	end
+
+	playerCooldowns[player] = now
+	remaining -= 1
+	model:SetAttribute(cfg.remainAttr, remaining)
+	updatePrompt(model, prompt, kind)
+
+	local added = addItemFunc:Invoke(player, cfg.itemId)
+	if not added then
+		local cur = (model:GetAttribute(cfg.remainAttr) or 0) + 1
+		model:SetAttribute(cfg.remainAttr, cur)
+		updatePrompt(model, prompt, kind)
+		flashPromptMessage(model, prompt, kind, "Inventory Full")
+		return
+	end
+
+	if kind == "Choppable" then
+		useAnimRemote:FireClient(player, cfg.requiredTool ~= "" and cfg.requiredTool or "Axe")
+	else
+		pickupAnimRemote:FireClient(player)
+	end
+
+	local part = prompt.Parent:IsA("BasePart") and prompt.Parent
+		or (prompt.Parent and prompt.Parent:IsA("Attachment") and prompt.Parent.Parent)
+		or model:FindFirstChildWhichIsA("BasePart", true)
+	playResourceSound(part, kind == "Choppable", cfg.itemId)
+	if kind == "Choppable" and emitNoise and part then
+		emitNoise:Fire(part.Position, watcherAI:GetAttribute("ChopNoiseRadius"), player)
+	end
+
+	if (model:GetAttribute(cfg.remainAttr) or 0) <= 0 and not respawnScheduled[model] then
+		local respawn = model:GetAttribute("RespawnTime") or 0
+		if respawn > 0 then
+			local pressure = worldState:GetAttribute("ResourcePressure") or 1
+			local scaledRespawn = respawn * pressure
+			respawnScheduled[model] = true
+			task.delay(scaledRespawn, function()
+				respawnScheduled[model] = nil
+				if model.Parent then
+					model:SetAttribute(cfg.remainAttr, model:GetAttribute(cfg.maxAttr) or cfg.defaultMax)
+					if prompt.Parent then
+						updatePrompt(model, prompt, kind)
+					end
+				end
+			end)
+		end
+	end
+end)
