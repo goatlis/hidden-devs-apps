@@ -1,0 +1,906 @@
+local CollectionService = game:GetService("CollectionService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerStorage = game:GetService("ServerStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local itemsFolder = ReplicatedStorage:WaitForChild("Items")
+local recipesFolder = ReplicatedStorage:WaitForChild("Recipes")
+local remotes = ReplicatedStorage:WaitForChild("Remotes")
+local actionRemote = remotes:WaitForChild("InventoryAction")
+local syncRemote = remotes:WaitForChild("InventorySync")
+local pickupAnimRemote = remotes:WaitForChild("PickupAnim")
+local useAnimRemote = remotes:WaitForChild("UseAnim")
+local survivalScript = ServerScriptService:WaitForChild("Survival")
+local modifyStatEvent = survivalScript:WaitForChild("ModifyStat")
+local addItemFunc = script:WaitForChild("AddItem")
+local consumeItemFunc = script:WaitForChild("ConsumeItem")
+local getEquippedFunc = script:WaitForChild("GetEquippedItem")
+local watcherAI = ServerScriptService:FindFirstChild("WatcherAI")
+local emitNoise = watcherAI and watcherAI:FindFirstChild("EmitNoise")
+
+local dropTemplates = ServerStorage:FindFirstChild("ItemModels")
+if not dropTemplates then
+	dropTemplates = Instance.new("Folder")
+	dropTemplates.Name = "ItemModels"
+	dropTemplates.Parent = ServerStorage
+end
+local clothingTemplates = ServerStorage:FindFirstChild("ClothingTemplates")
+local backpackTemplate = ReplicatedStorage:FindFirstChild("BackPack")
+
+local inventories = {}
+local consumeCooldowns = {}
+local consumingPlayers = {}
+local dropCooldowns = {}
+local craftCooldowns = {}
+local claimedPickups = {}
+
+local function clearHeldItem(character)
+	if not character then
+		return
+	end
+	local existing = character:FindFirstChild("HeldItem")
+	if existing then
+		existing:Destroy()
+	end
+end
+
+local function attachBackpack(player)
+	local character = player.Character
+	if not character then
+		return
+	end
+	local existing = character:FindFirstChild("WornBackpack")
+	if existing then
+		existing:Destroy()
+	end
+	local template = backpackTemplate or ReplicatedStorage:FindFirstChild("BackPack")
+	if not template then
+		return
+	end
+	local torso = character:FindFirstChild("Torso") or character:FindFirstChild("UpperTorso")
+	if not torso then
+		task.spawn(function()
+			local found = character:WaitForChild("Torso", 5) or character:WaitForChild("UpperTorso", 1)
+			if found and character.Parent and player.Character == character then
+				attachBackpack(player)
+			end
+		end)
+		return
+	end
+	if not torso:IsA("BasePart") then
+		return
+	end
+	local clone = template:Clone()
+	clone.Name = "WornBackpack"
+	local mount = clone.PrimaryPart or clone:FindFirstChild("Mount")
+	if not mount or not mount:IsA("BasePart") then
+		clone:Destroy()
+		return
+	end
+	for _, d in clone:GetDescendants() do
+		if d:IsA("BasePart") then
+			d.Anchored = false
+			d.CanCollide = false
+			d.CanQuery = false
+			d.CanTouch = false
+			d.Massless = true
+		end
+	end
+	local wearing = player:GetAttribute("WearingClothing")
+	local extraZ = (typeof(wearing) == "string" and wearing ~= "") and 0.18 or 0
+	clone:PivotTo(torso.CFrame * CFrame.new(0, 0, extraZ))
+	local weld = Instance.new("WeldConstraint")
+	weld.Part0 = torso
+	weld.Part1 = mount
+	weld.Parent = mount
+	clone.Parent = character
+end
+
+local function clearWornClothing(player)
+	player:SetAttribute("WearingClothing", "")
+	player:SetAttribute("ColdResistance", 0)
+	local character = player.Character
+	if not character then
+		return
+	end
+	local worn = character:FindFirstChild("WornClothing")
+	if worn then
+		worn:Destroy()
+	end
+	attachBackpack(player)
+end
+
+local function wearClothing(player, itemId)
+	local def = itemsFolder:FindFirstChild(itemId)
+	local character = player.Character
+	if not def or not character then
+		return
+	end
+	clearWornClothing(player)
+	local resist = def:GetAttribute("ColdResistance") or 0
+	player:SetAttribute("WearingClothing", itemId)
+	player:SetAttribute("ColdResistance", math.clamp(resist, 0, 0.9))
+
+	local template = clothingTemplates and clothingTemplates:FindFirstChild(itemId)
+	if not template then
+		return
+	end
+	local wornModel = Instance.new("Model")
+	wornModel.Name = "WornClothing"
+	for _, piece in template:GetChildren() do
+		if piece:IsA("BasePart") then
+			local limbR6 = piece:GetAttribute("LimbR6")
+			local limbR15 = piece:GetAttribute("LimbR15")
+			local limb = (limbR6 and character:FindFirstChild(limbR6)) or (limbR15 and character:FindFirstChild(limbR15))
+			if limb and limb:IsA("BasePart") then
+				local clone = piece:Clone()
+				clone.Anchored = false
+				clone.CanCollide = false
+				clone.CanQuery = false
+				clone.CanTouch = false
+				clone.Massless = true
+				local offset = piece:GetAttribute("Offset")
+				clone.CFrame = typeof(offset) == "CFrame" and (limb.CFrame * offset) or limb.CFrame
+				local weld = Instance.new("WeldConstraint")
+				weld.Part0 = limb
+				weld.Part1 = clone
+				weld.Parent = clone
+				clone.Parent = wornModel
+			end
+		end
+	end
+	wornModel.Parent = character
+	attachBackpack(player)
+end
+
+local function getBeltSlotData(inv, beltIdx)
+	local packIdx = inv.belt[beltIdx]
+	return packIdx and inv.pack[packIdx] or nil
+end
+
+local function buildBeltView(inv)
+	local out = {}
+	local slotCount = script:GetAttribute("SlotCount")
+	for i = 1, slotCount do
+		local data = getBeltSlotData(inv, i)
+		if data then
+			out[i] = { id = data.id, count = data.count }
+		end
+	end
+	return out
+end
+
+local function cleanupBelt(inv)
+	local slotCount = script:GetAttribute("SlotCount")
+	for i = 1, slotCount do
+		local packIdx = inv.belt[i]
+		if packIdx and not inv.pack[packIdx] then
+			inv.belt[i] = nil
+		end
+	end
+end
+
+local function autoBindToBelt(inv, packIdx)
+	local slotCount = script:GetAttribute("SlotCount")
+	for i = 1, slotCount do
+		if inv.belt[i] == packIdx then
+			return
+		end
+	end
+	for i = 1, slotCount do
+		if not inv.belt[i] then
+			inv.belt[i] = packIdx
+			return
+		end
+	end
+end
+
+local function updateHeldItem(player)
+	local inv = inventories[player]
+	local character = player.Character
+	clearHeldItem(character)
+	if not inv then
+		player:SetAttribute("EquippedItem", "")
+		return
+	end
+	local slot = inv.selected > 0 and getBeltSlotData(inv, inv.selected) or nil
+	local itemId = slot and slot.id or ""
+	player:SetAttribute("EquippedItem", itemId)
+	if itemId ~= "Flashlight" then
+		player:SetAttribute("FlashlightOn", false)
+	end
+	if itemId == "" or not character or player:GetAttribute("WearingClothing") == itemId then
+		return
+	end
+	local hand = character:FindFirstChild("RightHand") or character:FindFirstChild("Right Arm")
+	local template = dropTemplates:FindFirstChild(itemId)
+	local def = itemsFolder:FindFirstChild(itemId)
+	if not hand or not template or not def then
+		return
+	end
+	local clone = template:Clone()
+	clone.Name = "HeldItem"
+	for _, desc in clone:GetDescendants() do
+		if desc:IsA("ProximityPrompt") or desc:IsA("BaseScript") then
+			desc:Destroy()
+		end
+	end
+	local parts = {}
+	for _, desc in clone:GetDescendants() do
+		if desc:IsA("BasePart") then
+			desc.Anchored = false
+			desc.CanCollide = false
+			desc.CanQuery = false
+			desc.CanTouch = false
+			desc.Massless = true
+			table.insert(parts, desc)
+		end
+	end
+	if #parts == 0 then
+		clone:Destroy()
+		return
+	end
+	local anchor = (clone:IsA("Model") and clone.PrimaryPart) or parts[1]
+	local pivotCF = clone:IsA("Model") and clone:GetPivot() or anchor.CFrame
+	local handle = Instance.new("Part")
+	handle.Name = "Handle"
+	handle.Size = Vector3.new(0.2, 0.2, 0.2)
+	handle.Transparency = 1
+	handle.Anchored = false
+	handle.CanCollide = false
+	handle.CanQuery = false
+	handle.CanTouch = false
+	handle.Massless = true
+	handle.CFrame = pivotCF
+	handle.Parent = clone
+	for _, part in parts do
+		local w = Instance.new("WeldConstraint")
+		w.Part0 = handle
+		w.Part1 = part
+		w.Parent = handle
+	end
+	local gripPos = def:GetAttribute("GripPosition") or Vector3.new(0, -1, -0.35)
+	local gripRot = def:GetAttribute("GripRotation") or Vector3.zero
+	local gripCF = CFrame.new(gripPos) * CFrame.Angles(math.rad(gripRot.X), math.rad(gripRot.Y), math.rad(gripRot.Z))
+	local motor = Instance.new("Motor6D")
+	motor.Name = "HeldItemMotor"
+	motor.Part0 = hand
+	motor.Part1 = handle
+	motor.C0 = gripCF
+	motor.C1 = CFrame.identity
+	motor.Parent = handle
+	clone.Parent = character
+end
+
+local function sync(player)
+	local inv = inventories[player]
+	if inv then
+		cleanupBelt(inv)
+		syncRemote:FireClient(player, buildBeltView(inv), inv.selected, inv.pack, inv.belt)
+	end
+end
+
+local function createInventory(player)
+	local inv = { pack = {}, belt = {}, selected = 0 }
+	inventories[player] = inv
+	consumingPlayers[player] = nil
+	player:SetAttribute("FlashlightOn", false)
+	clearWornClothing(player)
+	updateHeldItem(player)
+	sync(player)
+	return inv
+end
+
+local function findItemRoot(inst)
+	local current = inst
+	while current and current ~= workspace do
+		if current:GetAttribute("ItemId") then
+			return current
+		end
+		current = current.Parent
+	end
+	return nil
+end
+
+local function findFreePackIndex(inv, def)
+	local strapCount = script:GetAttribute("StrapCount")
+	local packCount = script:GetAttribute("PackCount")
+	local isStrap = def:GetAttribute("SlotType") == "Strap"
+	if isStrap then
+		for i = 1, strapCount do
+			if not inv.pack[i] then
+				return i
+			end
+		end
+	end
+	for i = strapCount + 1, packCount do
+		if not inv.pack[i] then
+			return i
+		end
+	end
+	if not isStrap then
+		for i = 1, strapCount do
+			if not inv.pack[i] then
+				return i
+			end
+		end
+	end
+	return nil
+end
+
+local function addItem(player, itemId)
+	local def = itemsFolder:FindFirstChild(itemId)
+	local inv = inventories[player]
+	if not def or not inv then
+		return false
+	end
+	local packCount = script:GetAttribute("PackCount")
+	local maxStack = def:GetAttribute("MaxStack") or 1
+
+	for i = 1, packCount do
+		local slot = inv.pack[i]
+		if slot and slot.id == itemId and slot.count < maxStack then
+			slot.count += 1
+			sync(player)
+			return true
+		end
+	end
+
+	local freeIdx = findFreePackIndex(inv, def)
+	if freeIdx then
+		inv.pack[freeIdx] = { id = itemId, count = 1 }
+		autoBindToBelt(inv, freeIdx)
+		updateHeldItem(player)
+		sync(player)
+		return true
+	end
+
+	return false
+end
+
+local function consumeItem(player, itemId, amount)
+	local inv = inventories[player]
+	if not inv then
+		return false
+	end
+	local need = amount or 1
+	local packCount = script:GetAttribute("PackCount")
+	local total = 0
+	for i = 1, packCount do
+		local slot = inv.pack[i]
+		if slot and slot.id == itemId then
+			total += slot.count
+		end
+	end
+	if total < need then
+		return false
+	end
+	for i = 1, packCount do
+		local slot = inv.pack[i]
+		if slot and slot.id == itemId and need > 0 then
+			local take = math.min(slot.count, need)
+			slot.count -= take
+			need -= take
+			if slot.count <= 0 then
+				inv.pack[i] = nil
+			end
+		end
+	end
+	cleanupBelt(inv)
+	updateHeldItem(player)
+	sync(player)
+	return true
+end
+
+addItemFunc.OnInvoke = addItem
+consumeItemFunc.OnInvoke = consumeItem
+getEquippedFunc.OnInvoke = function(player)
+	local inv = inventories[player]
+	if not inv or inv.selected <= 0 then
+		return nil
+	end
+	local slot = getBeltSlotData(inv, inv.selected)
+	return slot and slot.id or nil
+end
+
+local function spawnDroppedModel(player, itemId)
+	local template = dropTemplates:FindFirstChild(itemId)
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not template or not root then
+		return
+	end
+	local clone = template:Clone()
+	clone:SetAttribute("PickingUp", false)
+	for _, desc in clone:GetDescendants() do
+		if desc:IsA("ProximityPrompt") then
+			desc.Enabled = true
+		end
+	end
+	local dropPos = root.Position + root.CFrame.LookVector * script:GetAttribute("DropDistance")
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { character }
+	local hit = workspace:Raycast(dropPos + Vector3.new(0, 2, 0), Vector3.new(0, -10, 0), rayParams)
+	local _, size = clone:GetBoundingBox()
+	local finalPos = hit and (hit.Position + Vector3.new(0, size.Y * 0.5, 0)) or dropPos
+	clone:PivotTo(CFrame.new(finalPos))
+	clone.Parent = workspace
+	if emitNoise then
+		emitNoise:Fire(finalPos, watcherAI:GetAttribute("DropNoiseRadius"), player)
+	end
+end
+
+local function canAddItem(player, itemId)
+	local def = itemsFolder:FindFirstChild(itemId)
+	local inv = inventories[player]
+	if not def or not inv then
+		return false
+	end
+	local packCount = script:GetAttribute("PackCount")
+	local maxStack = def:GetAttribute("MaxStack") or 1
+	for i = 1, packCount do
+		local slot = inv.pack[i]
+		if slot and slot.id == itemId and slot.count < maxStack then
+			return true
+		end
+	end
+	return findFreePackIndex(inv, def) ~= nil
+end
+
+local function isOnGround(player, itemRoot)
+	local override = itemRoot:GetAttribute("GroundPickup")
+	if typeof(override) == "boolean" then
+		return override
+	end
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not root or not humanoid then
+		return false
+	end
+	local cf, size
+	if itemRoot:IsA("Model") then
+		cf, size = itemRoot:GetBoundingBox()
+	elseif itemRoot:IsA("BasePart") then
+		cf, size = itemRoot.CFrame, itemRoot.Size
+	else
+		return false
+	end
+	local footY = root.Position.Y - (root.Size.Y * 0.5 + humanoid.HipHeight)
+	local itemBottomY = cf.Position.Y - size.Y * 0.5
+	return (itemBottomY - footY) <= script:GetAttribute("GroundMaxHeight")
+end
+
+local function getPromptWorldPos(prompt)
+	local p = prompt.Parent
+	if not p then
+		return nil
+	end
+	if p:IsA("Attachment") then
+		return p.WorldPosition
+	elseif p:IsA("BasePart") then
+		return p.Position
+	elseif p:IsA("Model") then
+		return p:GetPivot().Position
+	end
+	return nil
+end
+
+local function isNearStation(player, stationTag)
+	if typeof(stationTag) ~= "string" or stationTag == "" then
+		return true
+	end
+	local character = player.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return false
+	end
+	for _, station in CollectionService:GetTagged(stationTag) do
+		if station:IsDescendantOf(workspace) then
+			local pos = station:IsA("BasePart") and station.Position or (station:IsA("Model") and station:GetPivot().Position or nil)
+			if pos and (root.Position - pos).Magnitude <= 14 then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function canCraftResultFit(inv, reqs, outItem, outCount)
+	local outDef = itemsFolder:FindFirstChild(outItem)
+	if not outDef then
+		return false
+	end
+	local packCount = script:GetAttribute("PackCount")
+	local maxStack = outDef:GetAttribute("MaxStack") or 1
+	local sim = {}
+	for i = 1, packCount do
+		local slot = inv.pack[i]
+		if slot then
+			sim[i] = { id = slot.id, count = slot.count }
+		end
+	end
+	for itemId, need in reqs do
+		local rem = need
+		for i = 1, packCount do
+			local slot = sim[i]
+			if slot and slot.id == itemId and rem > 0 then
+				local take = math.min(slot.count, rem)
+				slot.count -= take
+				rem -= take
+				if slot.count <= 0 then
+					sim[i] = nil
+				end
+			end
+		end
+		if rem > 0 then
+			return false
+		end
+	end
+	local toAdd = outCount
+	for i = 1, packCount do
+		local slot = sim[i]
+		if slot and slot.id == outItem and slot.count < maxStack then
+			local space = maxStack - slot.count
+			local put = math.min(space, toAdd)
+			slot.count += put
+			toAdd -= put
+			if toAdd <= 0 then
+				return true
+			end
+		end
+	end
+	for i = 1, packCount do
+		if not sim[i] then
+			local put = math.min(maxStack, toAdd)
+			sim[i] = { id = outItem, count = put }
+			toAdd -= put
+			if toAdd <= 0 then
+				return true
+			end
+		end
+	end
+	return toAdd <= 0
+end
+
+ProximityPromptService.PromptTriggered:Connect(function(prompt, player)
+	local itemRoot = findItemRoot(prompt)
+	if not itemRoot or claimedPickups[itemRoot] or itemRoot:GetAttribute("PickingUp") == true then
+		return
+	end
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	local promptPos = getPromptWorldPos(prompt)
+	if not humanoid or humanoid.Health <= 0 or not root or not promptPos then
+		return
+	end
+	if (root.Position - promptPos).Magnitude > (prompt.MaxActivationDistance + 5) then
+		return
+	end
+	local itemId = itemRoot:GetAttribute("ItemId")
+	if not itemsFolder:FindFirstChild(itemId) or not canAddItem(player, itemId) then
+		return
+	end
+	claimedPickups[itemRoot] = true
+	itemRoot:SetAttribute("PickingUp", true)
+	prompt.Enabled = false
+	if not dropTemplates:FindFirstChild(itemId) then
+		local copy = itemRoot:Clone()
+		copy.Name = itemId
+		copy:SetAttribute("PickingUp", false)
+		for _, desc in copy:GetDescendants() do
+			if desc:IsA("ProximityPrompt") then
+				desc.Enabled = true
+			end
+		end
+		copy.Parent = dropTemplates
+	end
+	if isOnGround(player, itemRoot) then
+		pickupAnimRemote:FireClient(player)
+		task.delay(script:GetAttribute("GroundPickupDelay"), function()
+			if not itemRoot.Parent then
+				claimedPickups[itemRoot] = nil
+				return
+			end
+			local curChar = player.Character
+			local curHum = curChar and curChar:FindFirstChildOfClass("Humanoid")
+			if player.Parent and curHum and curHum.Health > 0 and addItem(player, itemId) then
+				claimedPickups[itemRoot] = nil
+				itemRoot:Destroy()
+			else
+				claimedPickups[itemRoot] = nil
+				itemRoot:SetAttribute("PickingUp", false)
+				if prompt.Parent then
+					prompt.Enabled = true
+				end
+			end
+		end)
+	else
+		if addItem(player, itemId) then
+			claimedPickups[itemRoot] = nil
+			itemRoot:Destroy()
+		else
+			claimedPickups[itemRoot] = nil
+			itemRoot:SetAttribute("PickingUp", false)
+			if prompt.Parent then
+				prompt.Enabled = true
+			end
+		end
+	end
+end)
+
+local function canBenefitFromStat(player, stat, amount)
+	if typeof(stat) ~= "string" or stat == "" or typeof(amount) ~= "number" or amount <= 0 then
+		return true
+	end
+	if stat == "Health" then
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		return humanoid ~= nil and humanoid.Health < humanoid.MaxHealth - 0.5
+	end
+	local current = player:GetAttribute(stat)
+	local maxStat = survivalScript:GetAttribute("MaxStat") or 100
+	if typeof(current) ~= "number" then
+		return true
+	end
+	return current < maxStat - 0.5
+end
+
+local function usePackSlot(player, inv, packIdx)
+	local slot = inv.pack[packIdx]
+	if not slot then
+		return
+	end
+	local def = itemsFolder:FindFirstChild(slot.id)
+	if not def then
+		return
+	end
+	if slot.id == "Flashlight" then
+		player:SetAttribute("FlashlightOn", player:GetAttribute("FlashlightOn") ~= true)
+		useAnimRemote:FireClient(player, slot.id)
+		return
+	end
+	local coldResist = def:GetAttribute("ColdResistance")
+	if typeof(coldResist) == "number" and coldResist > 0 then
+		if player:GetAttribute("WearingClothing") == slot.id then
+			clearWornClothing(player)
+		else
+			wearClothing(player, slot.id)
+		end
+		updateHeldItem(player)
+		useAnimRemote:FireClient(player, slot.id)
+		return
+	end
+	local stat = def:GetAttribute("Stat")
+	local amount = def:GetAttribute("Amount")
+	local consumes = def:GetAttribute("Consume") == true
+	if consumes then
+		if consumingPlayers[player] then
+			return
+		end
+		local now = os.clock()
+		local cd = script:GetAttribute("ConsumeCooldown") or 0.6
+		if (consumeCooldowns[player] or 0) + cd > now then
+			return
+		end
+		if not canBenefitFromStat(player, stat, amount) then
+			return
+		end
+		local useDur = math.max(0.2, def:GetAttribute("UseDuration") or 1.2)
+		local itemId = slot.id
+		local startChar = player.Character
+		consumingPlayers[player] = true
+		consumeCooldowns[player] = now + useDur
+		useAnimRemote:FireClient(player, itemId, useDur)
+		task.delay(useDur, function()
+			consumingPlayers[player] = nil
+			if not player.Parent or player.Character ~= startChar or inventories[player] ~= inv then
+				return
+			end
+			local hum = startChar and startChar:FindFirstChildOfClass("Humanoid")
+			if not hum or hum.Health <= 0 then
+				return
+			end
+			local curSlot = inv.pack[packIdx]
+			if not curSlot or curSlot.id ~= itemId or curSlot.count <= 0 then
+				return
+			end
+			if typeof(stat) == "string" and stat ~= "" and typeof(amount) == "number" and amount ~= 0 then
+				modifyStatEvent:Fire(player, stat, amount)
+			end
+			curSlot.count -= 1
+			if curSlot.count <= 0 then
+				inv.pack[packIdx] = nil
+				cleanupBelt(inv)
+				updateHeldItem(player)
+			end
+			sync(player)
+		end)
+		return
+	end
+	useAnimRemote:FireClient(player, slot.id, 0.45)
+	if typeof(stat) == "string" and stat ~= "" and typeof(amount) == "number" and amount ~= 0 then
+		modifyStatEvent:Fire(player, stat, amount)
+	end
+end
+
+local function dropPackSlot(player, inv, packIdx)
+	local slot = inv.pack[packIdx]
+	if not slot then
+		return
+	end
+	local itemId = slot.id
+	slot.count -= 1
+	if slot.count <= 0 then
+		inv.pack[packIdx] = nil
+		cleanupBelt(inv)
+		if player:GetAttribute("WearingClothing") == itemId then
+			clearWornClothing(player)
+		end
+		updateHeldItem(player)
+	end
+	sync(player)
+	spawnDroppedModel(player, itemId)
+end
+
+local function countItemInPack(inv, itemId)
+	local total = 0
+	local packCount = script:GetAttribute("PackCount")
+	for i = 1, packCount do
+		local slot = inv.pack[i]
+		if slot and slot.id == itemId then
+			total += slot.count
+		end
+	end
+	return total
+end
+
+actionRemote.OnServerEvent:Connect(function(player, action, arg1, arg2)
+	local inv = inventories[player]
+	local character = player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if not inv or not humanoid or humanoid.Health <= 0 then
+		return
+	end
+	local slotCount = script:GetAttribute("SlotCount")
+	local packCount = script:GetAttribute("PackCount")
+
+	if action == "Equip" and typeof(arg1) == "number" and arg1 == arg1 then
+		if consumingPlayers[player] then
+			return
+		end
+		local slotIndex = math.floor(arg1)
+		if slotIndex >= 0 and slotIndex <= slotCount then
+			inv.selected = slotIndex
+			updateHeldItem(player)
+			sync(player)
+		end
+	elseif action == "Use" then
+		local packIdx = inv.selected > 0 and inv.belt[inv.selected] or nil
+		if packIdx then
+			usePackSlot(player, inv, packIdx)
+		end
+	elseif action == "Drop" then
+		if consumingPlayers[player] then
+			return
+		end
+		local now = os.clock()
+		if (dropCooldowns[player] or 0) + 0.18 > now then
+			return
+		end
+		local packIdx = inv.selected > 0 and inv.belt[inv.selected] or nil
+		if packIdx then
+			dropCooldowns[player] = now
+			dropPackSlot(player, inv, packIdx)
+		end
+	elseif action == "UsePack" and typeof(arg1) == "number" and arg1 == arg1 then
+		local packIdx = math.floor(arg1)
+		if packIdx >= 1 and packIdx <= packCount then
+			usePackSlot(player, inv, packIdx)
+		end
+	elseif action == "DropPack" and typeof(arg1) == "number" and arg1 == arg1 then
+		if consumingPlayers[player] then
+			return
+		end
+		local now = os.clock()
+		if (dropCooldowns[player] or 0) + 0.18 > now then
+			return
+		end
+		local packIdx = math.floor(arg1)
+		if packIdx >= 1 and packIdx <= packCount then
+			dropCooldowns[player] = now
+			dropPackSlot(player, inv, packIdx)
+		end
+	elseif action == "AssignBelt" and typeof(arg1) == "number" and arg1 == arg1 then
+		local packIdx = math.floor(arg1)
+		if packIdx < 1 or packIdx > packCount or not inv.pack[packIdx] then
+			return
+		end
+		local targetBelt = (typeof(arg2) == "number" and arg2 == arg2) and math.floor(arg2) or 0
+		if targetBelt < 1 or targetBelt > slotCount then
+			if inv.selected >= 1 and inv.selected <= slotCount then
+				targetBelt = inv.selected
+			else
+				targetBelt = 1
+				for i = 1, slotCount do
+					if not inv.belt[i] then
+						targetBelt = i
+						break
+					end
+				end
+			end
+		end
+		for i = 1, slotCount do
+			if inv.belt[i] == packIdx then
+				inv.belt[i] = nil
+			end
+		end
+		inv.belt[targetBelt] = packIdx
+		inv.selected = targetBelt
+		updateHeldItem(player)
+		sync(player)
+	elseif action == "Craft" and typeof(arg1) == "string" then
+		if consumingPlayers[player] then
+			return
+		end
+		local now = os.clock()
+		if (craftCooldowns[player] or 0) + 0.35 > now then
+			return
+		end
+		local recipe = recipesFolder:FindFirstChild(arg1)
+		if not recipe then
+			return
+		end
+		local station = recipe:GetAttribute("RequiresStation")
+		if typeof(station) == "string" and station ~= "" and not isNearStation(player, station) then
+			return
+		end
+		local ingFolder = recipe:FindFirstChild("Ingredients")
+		local outItem = recipe:GetAttribute("OutputItem")
+		local outCount = math.max(1, math.floor(recipe:GetAttribute("OutputCount") or 1))
+		if not ingFolder or typeof(outItem) ~= "string" or not itemsFolder:FindFirstChild(outItem) then
+			return
+		end
+		local reqs = ingFolder:GetAttributes()
+		local hasAny = false
+		for itemId, need in reqs do
+			hasAny = true
+			if typeof(need) ~= "number" or need <= 0 or countItemInPack(inv, itemId) < need then
+				return
+			end
+		end
+		if not hasAny or not canCraftResultFit(inv, reqs, outItem, outCount) then
+			return
+		end
+		craftCooldowns[player] = now
+		for itemId, need in reqs do
+			consumeItem(player, itemId, need)
+		end
+		for _ = 1, outCount do
+			addItem(player, outItem)
+		end
+	end
+end)
+
+Players.PlayerAdded:Connect(function(player)
+	createInventory(player)
+	player.CharacterAdded:Connect(function()
+		createInventory(player)
+	end)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	inventories[player] = nil
+	consumeCooldowns[player] = nil
+	consumingPlayers[player] = nil
+	dropCooldowns[player] = nil
+	craftCooldowns[player] = nil
+end)
+
+for _, player in Players:GetPlayers() do
+	createInventory(player)
+end
