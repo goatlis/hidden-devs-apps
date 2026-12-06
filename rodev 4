@@ -1,0 +1,269 @@
+local CollectionService = game:GetService("CollectionService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local ServerScriptService = game:GetService("ServerScriptService")
+local SoundService = game:GetService("SoundService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+
+local FootstepModule = require(ReplicatedStorage:WaitForChild("FootstepModule"))
+local worldState = ReplicatedStorage:WaitForChild("WorldState")
+local useAnimRemote = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("UseAnim")
+local consumeItemFunc = ServerScriptService:WaitForChild("Inventory"):WaitForChild("ConsumeItem")
+local survivalAudio = SoundService:FindFirstChild("SurvivalAudio")
+
+local cachedVfx = {}
+local fireBusy = {}
+local playerCooldowns = {}
+local activeHolders = {}
+local elapsed = 0
+
+Players.PlayerRemoving:Connect(function(player)
+	playerCooldowns[player] = nil
+	for prompt, holders in activeHolders do
+		holders[player] = nil
+	end
+end)
+
+local function isAliveNearPrompt(player, prompt)
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not hum or hum.Health <= 0 or not root then
+		return false
+	end
+	local p = prompt.Parent
+	local pos = p and (p:IsA("Attachment") and p.WorldPosition or (p:IsA("BasePart") and p.Position or (p:IsA("Model") and p:GetPivot().Position or nil)))
+	if not pos then
+		return false
+	end
+	return (root.Position - pos).Magnitude <= (prompt.MaxActivationDistance + 5)
+end
+
+local function playFireFeedback(part)
+	if not part then
+		return
+	end
+	local igniteSrc = survivalAudio and survivalAudio:FindFirstChild("FireIgnite")
+	local soundId = (igniteSrc and igniteSrc:IsA("Sound") and igniteSrc.SoundId ~= "") and igniteSrc.SoundId or nil
+	if not soundId and FootstepModule.SoundIds and FootstepModule.SoundIds.Wood then
+		soundId = FootstepModule:GetRandomSound(FootstepModule.SoundIds.Wood)
+	end
+	if not soundId then
+		return
+	end
+	local s = Instance.new("Sound")
+	s.SoundId = soundId
+	s.Volume = 0.65
+	s.PlaybackSpeed = 0.85 + math.random() * 0.2
+	s.RollOffMaxDistance = 42
+	s.Parent = part
+	s:Play()
+	s.Ended:Once(function()
+		s:Destroy()
+	end)
+	task.delay(2.5, function()
+		if s.Parent then
+			s:Destroy()
+		end
+	end)
+end
+
+local function cacheFire(fireModel)
+	if cachedVfx[fireModel] then
+		return cachedVfx[fireModel]
+	end
+	local emitters = {}
+	local lights = {}
+	for _, desc in fireModel:GetDescendants() do
+		if desc:IsA("ParticleEmitter") then
+			table.insert(emitters, { emitter = desc, baseRate = desc.Rate })
+		elseif desc:IsA("PointLight") then
+			table.insert(lights, { light = desc, baseBright = desc.Brightness, baseRange = desc.Range })
+		end
+	end
+	local prompt = fireModel:FindFirstChildWhichIsA("ProximityPrompt", true)
+	local host = fireModel:FindFirstChild("FireVFX") or fireModel:FindFirstChildWhichIsA("BasePart", true)
+	local crackle
+	local crackleSrc = survivalAudio and survivalAudio:FindFirstChild("FireCrackle")
+	if host and crackleSrc and crackleSrc:IsA("Sound") then
+		crackle = host:FindFirstChild("FireCrackleLoop")
+		if not crackle then
+			crackle = crackleSrc:Clone()
+			crackle.Name = "FireCrackleLoop"
+			crackle.Looped = true
+			crackle.RollOffMaxDistance = 36
+			crackle.Volume = 0
+			crackle.Parent = host
+		end
+	end
+	local data = {
+		emitters = emitters,
+		lights = lights,
+		prompt = prompt,
+		host = host,
+		crackle = crackle,
+		crackleMaxVol = (crackleSrc and crackleSrc:IsA("Sound")) and crackleSrc.Volume or 0.55,
+		seed = math.random() * 100,
+	}
+	cachedVfx[fireModel] = data
+	return data
+end
+
+local function updateVisuals(fireModel)
+	local data = cacheFire(fireModel)
+	local maxFuel = fireModel:GetAttribute("MaxFuel") or 100
+	local fuel = math.clamp(fireModel:GetAttribute("Fuel") or 0, 0, maxFuel)
+	local ratio = maxFuel > 0 and (fuel / maxFuel) or 0
+	local lit = fuel > 0
+	fireModel:SetAttribute("Lit", lit)
+
+	for _, e in data.emitters do
+		e.emitter.Enabled = lit
+		e.emitter.Rate = lit and (e.baseRate * (0.25 + 0.75 * ratio)) or 0
+	end
+	for _, l in data.lights do
+		l.light.Enabled = lit
+		l.light.Brightness = lit and (l.baseBright * (0.35 + 0.65 * ratio)) or 0
+		l.light.Range = lit and (l.baseRange * (0.48 + 0.52 * ratio)) or 0
+	end
+	if data.crackle and data.crackle.Parent and data.crackle.SoundId ~= "" then
+		data.crackle.Volume = lit and (data.crackleMaxVol * (0.35 + 0.65 * ratio)) or 0
+		if lit and not data.crackle.IsPlaying then
+			data.crackle:Play()
+		elseif not lit and data.crackle.IsPlaying then
+			data.crackle:Stop()
+		end
+	end
+	if data.prompt then
+		local baseName = fireModel:GetAttribute("BaseName") or fireModel.Name
+		if not lit then
+			data.prompt.ActionText = "Light Fire"
+			data.prompt.ObjectText = baseName .. " (Out)"
+		elseif fuel >= maxFuel - 1 then
+			data.prompt.ActionText = "Full"
+			data.prompt.ObjectText = baseName .. " (100%)"
+		else
+			data.prompt.ActionText = "Add Wood"
+			data.prompt.ObjectText = string.format("%s (%d%%)", baseName, math.max(1, math.floor(ratio * 100 + 0.5)))
+		end
+	end
+end
+
+local function flashPromptMessage(fireModel, prompt, msg)
+	local holders = activeHolders[prompt]
+	local count = 0
+	if holders then
+		for _ in holders do
+			count += 1
+		end
+	end
+	if count > 1 then
+		return
+	end
+	prompt.ActionText = msg
+	task.delay(1.1, function()
+		if prompt.Parent and fireModel.Parent then
+			updateVisuals(fireModel)
+		end
+	end)
+end
+
+local function findCampfire(inst)
+	local current = inst
+	while current and current ~= workspace do
+		if CollectionService:HasTag(current, "Campfire") then
+			return current
+		end
+		current = current.Parent
+	end
+	return nil
+end
+
+ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt, player)
+	if findCampfire(prompt) then
+		if not activeHolders[prompt] then
+			activeHolders[prompt] = {}
+		end
+		activeHolders[prompt][player] = true
+	end
+end)
+
+ProximityPromptService.PromptButtonHoldEnded:Connect(function(prompt, player)
+	if activeHolders[prompt] then
+		activeHolders[prompt][player] = nil
+	end
+end)
+
+ProximityPromptService.PromptTriggered:Connect(function(prompt, player)
+	local fireModel = findCampfire(prompt)
+	if not fireModel or fireBusy[fireModel] or not isAliveNearPrompt(player, prompt) then
+		return
+	end
+	local now = os.clock()
+	if (playerCooldowns[player] or 0) + 0.35 > now then
+		return
+	end
+	local maxFuel = fireModel:GetAttribute("MaxFuel") or 100
+	local fuel = fireModel:GetAttribute("Fuel") or 0
+	if fuel >= maxFuel - 1 then
+		updateVisuals(fireModel)
+		return
+	end
+	fireBusy[fireModel] = true
+	playerCooldowns[player] = now
+	local used = consumeItemFunc:Invoke(player, script:GetAttribute("FuelItemId") or "Firewood", 1)
+	if used then
+		local curFuel = fireModel:GetAttribute("Fuel") or 0
+		local gain = fireModel:GetAttribute("FuelPerLog") or 35
+		fireModel:SetAttribute("Fuel", math.min(maxFuel, curFuel + gain))
+		updateVisuals(fireModel)
+		local data = cacheFire(fireModel)
+		playFireFeedback(data.host)
+		useAnimRemote:FireClient(player, "Firewood", 0.45)
+	else
+		flashPromptMessage(fireModel, prompt, "Need Firewood")
+	end
+	fireBusy[fireModel] = false
+end)
+
+for _, fireModel in CollectionService:GetTagged("Campfire") do
+	updateVisuals(fireModel)
+end
+CollectionService:GetInstanceAddedSignal("Campfire"):Connect(updateVisuals)
+
+RunService.Heartbeat:Connect(function(dt)
+	elapsed += dt
+	for fireModel, data in cachedVfx do
+		if not fireModel.Parent then
+			cachedVfx[fireModel] = nil
+		elseif fireModel:GetAttribute("Lit") == true then
+			local maxFuel = fireModel:GetAttribute("MaxFuel") or 100
+			local fuel = math.clamp(fireModel:GetAttribute("Fuel") or 0, 0, maxFuel)
+			local ratio = maxFuel > 0 and (fuel / maxFuel) or 0
+			local flicker = 1 + math.noise(elapsed * 8.5, data.seed, 0) * 0.12
+			for _, l in data.lights do
+				if l.light.Parent then
+					l.light.Brightness = l.baseBright * (0.35 + 0.65 * ratio) * flicker
+				end
+			end
+		end
+	end
+end)
+
+while true do
+	local dt = script:GetAttribute("TickRate") or 0.5
+	task.wait(dt)
+	local weather = worldState:GetAttribute("WeatherSeverity") or 0
+	for _, fireModel in CollectionService:GetTagged("Campfire") do
+		if fireModel:IsDescendantOf(workspace) then
+			local fuel = fireModel:GetAttribute("Fuel") or 0
+			if fuel > 0 then
+				local windMult = fireModel:GetAttribute("ShelterProtected") == true and 1 or (1 + weather * 0.35)
+				local burn = (fireModel:GetAttribute("BurnPerSecond") or 0.35) * windMult * dt
+				fireModel:SetAttribute("Fuel", math.max(0, fuel - burn))
+				updateVisuals(fireModel)
+			end
+		end
+	end
+end
