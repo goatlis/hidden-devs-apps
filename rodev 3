@@ -1,0 +1,321 @@
+local CollectionService = game:GetService("CollectionService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local ServerScriptService = game:GetService("ServerScriptService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local RunService = game:GetService("RunService")
+
+local FootstepModule = require(ReplicatedStorage:WaitForChild("FootstepModule"))
+local itemsFolder = ReplicatedStorage:WaitForChild("Items")
+local worldState = ReplicatedStorage:WaitForChild("WorldState")
+local remotes = ReplicatedStorage:WaitForChild("Remotes")
+local openCraftRemote = remotes:WaitForChild("OpenCraft")
+local useAnimRemote = remotes:WaitForChild("UseAnim")
+local inventory = ServerScriptService:WaitForChild("Inventory")
+local addItemFunc = inventory:WaitForChild("AddItem")
+local consumeItemFunc = inventory:WaitForChild("ConsumeItem")
+local getEquippedFunc = inventory:WaitForChild("GetEquippedItem")
+local survivalScript = ServerScriptService:WaitForChild("Survival")
+local modifyStatEvent = survivalScript:WaitForChild("ModifyStat")
+
+local activeSwings = {}
+local lightEntries = {}
+local chestStorage = {}
+local chestBusy = {}
+local chestCooldowns = {}
+local barrelCooldowns = {}
+local elapsed = 0
+
+Players.PlayerRemoving:Connect(function(player)
+	chestCooldowns[player] = nil
+	barrelCooldowns[player] = nil
+end)
+
+local function getItemDisplayName(itemId)
+	local def = itemsFolder:FindFirstChild(itemId)
+	return (def and def:GetAttribute("DisplayName")) or itemId
+end
+
+local function isAliveNearPrompt(player, prompt)
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not hum or hum.Health <= 0 or not root then
+		return false
+	end
+	local p = prompt.Parent
+	local pos = p and (p:IsA("Attachment") and p.WorldPosition or (p:IsA("BasePart") and p.Position or (p:IsA("Model") and p:GetPivot().Position or nil)))
+	if not pos then
+		return false
+	end
+	return (root.Position - pos).Magnitude <= (prompt.MaxActivationDistance + 5)
+end
+
+local function playWoodSound(parent, volume, pitch)
+	if not parent then
+		return
+	end
+	local sounds = FootstepModule.SoundIds and FootstepModule.SoundIds.Wood
+	if not sounds or #sounds == 0 then
+		return
+	end
+	local s = Instance.new("Sound")
+	s.SoundId = FootstepModule:GetRandomSound(sounds)
+	s.Volume = volume
+	s.PlaybackSpeed = pitch
+	s.RollOffMaxDistance = 42
+	s.Parent = parent
+	s:Play()
+	s.Ended:Once(function()
+		s:Destroy()
+	end)
+	task.delay(2, function()
+		if s.Parent then
+			s:Destroy()
+		end
+	end)
+end
+
+local function setModelCollide(model, enabled)
+	for _, d in model:GetDescendants() do
+		if d:IsA("BasePart") then
+			d.CanCollide = enabled
+		end
+	end
+end
+
+local function findTaggedAncestor(inst, tag)
+	local cur = inst
+	while cur and cur ~= workspace do
+		if CollectionService:HasTag(cur, tag) then
+			return cur
+		end
+		cur = cur.Parent
+	end
+	return nil
+end
+
+local function updateSealCounts()
+	local doorsClosed = 0
+	for _, door in CollectionService:GetTagged("CabinDoor") do
+		if door:GetAttribute("IsOpen") ~= true then
+			doorsClosed += 1
+		end
+	end
+	local shuttersClosed = 0
+	local seen = {}
+	for _, shutter in CollectionService:GetTagged("CabinShutter") do
+		local g = shutter:GetAttribute("ShutterGroup")
+		if g and not seen[g] then
+			seen[g] = true
+			if shutter:GetAttribute("IsClosed") == true then
+				shuttersClosed += 1
+			end
+		end
+	end
+	worldState:SetAttribute("DoorsClosed", doorsClosed)
+	worldState:SetAttribute("ShuttersClosed", shuttersClosed)
+end
+
+local function startSwing(model, targetAngle, duration, isClosing, disableCollide, soundPart)
+	local basePivot = model:GetAttribute("BasePivot")
+	if typeof(basePivot) ~= "CFrame" then
+		basePivot = model:GetPivot()
+		model:SetAttribute("BasePivot", basePivot)
+	end
+	local existing = activeSwings[model]
+	local currentAngle = existing and existing.currentAngle or (model:GetAttribute("CurrentAngle") or 0)
+	activeSwings[model] = {
+		model = model,
+		basePivot = basePivot,
+		startAngle = currentAngle,
+		targetAngle = targetAngle,
+		currentAngle = currentAngle,
+		elapsed = 0,
+		duration = math.max(0.1, duration),
+		isClosing = isClosing,
+		disableCollide = disableCollide,
+		soundPart = soundPart,
+	}
+	if disableCollide then
+		setModelCollide(model, false)
+	end
+end
+
+local function registerLight(model)
+	local pl = model:FindFirstChildWhichIsA("PointLight", true)
+	if not pl then
+		return
+	end
+	lightEntries[model] = {
+		light = pl,
+		seed = math.random() * 100,
+	}
+end
+
+for _, m in CollectionService:GetTagged("CabinLight") do
+	registerLight(m)
+end
+CollectionService:GetInstanceAddedSignal("CabinLight"):Connect(registerLight)
+
+updateSealCounts()
+
+ProximityPromptService.PromptTriggered:Connect(function(prompt, player)
+	local door = findTaggedAncestor(prompt, "CabinDoor")
+	if door then
+		local nowOpen = door:GetAttribute("IsOpen") ~= true
+		door:SetAttribute("IsOpen", nowOpen)
+		prompt.ActionText = nowOpen and "Close" or "Open"
+		local targetAngle = nowOpen and (door:GetAttribute("OpenAngle") or 95) or 0
+		local dur = nowOpen and (script:GetAttribute("DoorOpenDuration") or 0.85) or (script:GetAttribute("DoorCloseDuration") or 0.65)
+		local host = door:FindFirstChildWhichIsA("BasePart", true)
+		playWoodSound(host, 0.55, nowOpen and 0.54 or 0.62)
+		startSwing(door, targetAngle, dur, not nowOpen, true, host)
+		updateSealCounts()
+		return
+	end
+
+	local promptParent = prompt.Parent
+	local shutterGroup = promptParent and promptParent:GetAttribute("ShutterGroup")
+	if typeof(shutterGroup) == "string" and shutterGroup ~= "" then
+		local nowClosed = promptParent:GetAttribute("IsClosed") ~= true
+		promptParent:SetAttribute("IsClosed", nowClosed)
+		prompt.ActionText = nowClosed and "Open" or "Close"
+		local dur = script:GetAttribute("ShutterDuration") or 0.58
+		local stagger = script:GetAttribute("ShutterStagger") or 0.07
+		playWoodSound(promptParent, 0.5, nowClosed and 0.68 or 0.78)
+		for _, shutter in CollectionService:GetTagged("CabinShutter") do
+			if shutter:GetAttribute("ShutterGroup") == shutterGroup then
+				shutter:SetAttribute("IsClosed", nowClosed)
+				local targetAngle = nowClosed and (shutter:GetAttribute("SwingAngle") or 174) or 0
+				local delayTime = ((shutter:GetAttribute("LeafIndex") or 1) - 1) * stagger
+				task.delay(delayTime, function()
+					if shutter.Parent then
+						startSwing(shutter, targetAngle, dur, nowClosed, false, nil)
+					end
+				end)
+			end
+		end
+		updateSealCounts()
+		return
+	end
+
+	local workbench = findTaggedAncestor(prompt, "Workbench")
+	if workbench then
+		if isAliveNearPrompt(player, prompt) then
+			openCraftRemote:FireClient(player)
+		end
+		return
+	end
+
+	local chest = findTaggedAncestor(prompt, "StorageChest")
+	if chest then
+		if chestBusy[chest] or not isAliveNearPrompt(player, prompt) then
+			return
+		end
+		local now = os.clock()
+		if (chestCooldowns[player] or 0) + 0.3 > now then
+			return
+		end
+		chestCooldowns[player] = now
+		chestBusy[chest] = true
+		local list = chestStorage[chest]
+		if not list then
+			list = {}
+			chestStorage[chest] = list
+		end
+		local maxItems = chest:GetAttribute("MaxItems") or script:GetAttribute("MaxChestItems") or 12
+		local baseName = chest:GetAttribute("BaseName") or chest.Name
+		local equipped = getEquippedFunc:Invoke(player)
+		local host = chest:FindFirstChildWhichIsA("BasePart", true)
+		if typeof(equipped) == "string" and equipped ~= "" then
+			if #list < maxItems and consumeItemFunc:Invoke(player, equipped, 1) then
+				table.insert(list, equipped)
+				playWoodSound(host, 0.5, 0.7)
+			end
+		elseif #list > 0 then
+			local itemId = table.remove(list)
+			if addItemFunc:Invoke(player, itemId) then
+				playWoodSound(host, 0.45, 0.85)
+			else
+				table.insert(list, itemId)
+			end
+		end
+		if #list > 0 then
+			prompt.ObjectText = string.format("%s (%d/%d • %s)", baseName, #list, maxItems, getItemDisplayName(list[#list]))
+		else
+			prompt.ObjectText = baseName .. " (Empty)"
+		end
+		chestBusy[chest] = false
+		return
+	end
+
+	local barrel = findTaggedAncestor(prompt, "WaterBarrel")
+	if barrel then
+		if not isAliveNearPrompt(player, prompt) then
+			return
+		end
+		local maxStat = survivalScript:GetAttribute("MaxStat") or 100
+		local thirst = player:GetAttribute("Thirst")
+		if typeof(thirst) == "number" and thirst >= maxStat - 0.5 then
+			return
+		end
+		local now = os.clock()
+		local cd = script:GetAttribute("WaterBarrelCooldown") or 2
+		if (barrelCooldowns[player] or 0) + cd > now then
+			return
+		end
+		barrelCooldowns[player] = now
+		useAnimRemote:FireClient(player, "WaterCanteen", 1.1)
+		task.delay(0.8, function()
+			if player.Parent and isAliveNearPrompt(player, prompt) then
+				modifyStatEvent:Fire(player, "Thirst", script:GetAttribute("WaterBarrelThirst") or 30)
+			end
+		end)
+		return
+	end
+end)
+
+RunService.Heartbeat:Connect(function(dt)
+	elapsed += dt
+
+	for model, s in activeSwings do
+		if not model.Parent then
+			activeSwings[model] = nil
+		else
+			s.elapsed += dt
+			local t = math.clamp(s.elapsed / s.duration, 0, 1)
+			local eased
+			if s.isClosing then
+				eased = t < 0.5 and (2 * t * t) or (1 - math.pow(-2 * t + 2, 2) * 0.5)
+			else
+				eased = 1 - math.pow(1 - t, 3)
+			end
+			local angle = s.startAngle + (s.targetAngle - s.startAngle) * eased
+			s.currentAngle = angle
+			model:SetAttribute("CurrentAngle", angle)
+			model:PivotTo(s.basePivot * CFrame.Angles(0, math.rad(angle), 0))
+			if t >= 1 then
+				if s.disableCollide then
+					setModelCollide(model, true)
+				end
+				if s.isClosing and s.soundPart then
+					playWoodSound(s.soundPart, 0.65, 0.44)
+				end
+				activeSwings[model] = nil
+			end
+		end
+	end
+
+	local speed = script:GetAttribute("LightFlickerSpeed") or 7
+	local amount = script:GetAttribute("LightFlickerAmount") or 0.09
+	for model, entry in lightEntries do
+		if not model.Parent or not entry.light.Parent then
+			lightEntries[model] = nil
+		elseif model:GetAttribute("Lit") == true then
+			local base = model:GetAttribute("BaseBrightness") or 1
+			local n = math.noise(elapsed * speed, entry.seed, 0)
+			entry.light.Brightness = base * (1 + n * amount)
+		end
+	end
+end)
